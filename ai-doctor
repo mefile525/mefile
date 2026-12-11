@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""OpenAI 官方端点的本地只读诊断。需要 Python 3.11+。"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+
+API = "https://api.openai.com/v1"
+CHAT = "https://chatgpt.com/backend-api/codex"
+MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}")
+
+
+class Report:
+    def __init__(self, mode):
+        self.data = {"mode": mode, "time_utc": datetime.now(timezone.utc).isoformat(), "checks": []}
+
+    def add(self, check, level, detail, **evidence):
+        self.data["checks"].append(dict(id=check, level=level, detail=detail, **evidence))
+
+    def finish(self, as_json):
+        checks = self.data["checks"]
+        if as_json:
+            print(json.dumps(self.data, indent=2, ensure_ascii=False))
+        else:
+            print(f"AI 自检 · {self.data['mode']} · {self.data['time_utc']}")
+            for item in checks:
+                extra = " ".join(f"{k}={v}" for k, v in item.items() if k not in ("id", "level", "detail"))
+                print(f"[{item['level']}] {item['detail']} {extra}".rstrip())
+        return int(any(x["level"] == "异常" for x in checks))
+
+
+def classify(status, body):
+    error = body.get("error") if isinstance(body, dict) else None
+    error = error if isinstance(error, dict) else {}
+    tags = [error.get("code"), error.get("type")]
+    if "account_deactivated" in tags:
+        return "deactivated", "服务响应指示账号已停用。核对官方通知并联系支持。"
+    if "insufficient_quota" in tags:
+        return "quota", "项目额度不足。核对当前项目的额度和账单。"
+    if "rate_limit_exceeded" in tags:
+        return "rate_limit", "请求受到限流。降低并发并按服务提示重试。"
+    if "model_not_found" in tags:
+        return "model_access", "模型名有误或此项目无权访问。核对模型和项目。"
+    if "invalid_api_key" in tags:
+        return "invalid_key", "服务拒绝了此密钥。核对故障进程使用的凭据。"
+    return {
+        401: ("unauthorized", "认证失败。检查登录方式、密钥及项目设置。"),
+        403: ("denied", "访问被拒，原因待确认。核对账号通知并保留请求 ID。"),
+        429: ("limit_unknown", "收到 429，限流与额度原因待确认。查看项目用量和错误详情。"),
+    }.get(status, ("http_error", "收到未归类的 HTTP 响应。核对端点和服务状态，再按时间及请求 ID 排查。"))
+
+
+NETWORK = {
+    5: ("proxy_dns", "代理域名解析失败。检查代理环境变量和 DNS。"),
+    6: ("dns", "目标域名解析失败。检查当前环境的 DNS。"),
+    7: ("connect", "连接失败。检查代理、端口及防火墙。"),
+    28: ("timeout", "请求超时。检查当前网络或代理并复测。"),
+    35: ("tls", "TLS 握手失败。检查代理和 TLS 配置。"),
+    60: ("tls_certificate", "证书校验失败。检查系统时间、证书信任链和代理。"),
+    77: ("ca_file", "证书文件不可用。检查 curl 的 CA 路径。"),
+    97: ("proxy", "代理握手失败。核对代理协议和认证设置。"),
+}
+
+
+def probe(report, url, key=None, chat=False):
+    with tempfile.TemporaryDirectory() as tmp:
+        headers = Path(tmp) / "headers"
+        command = ["curl", "-q", "--silent", "--proto", "=https", "--connect-timeout", "5",
+                   "--max-time", "12", "--max-filesize", "4194304", "--dump-header", str(headers)]
+        if chat:
+            command.append("--head")
+        if key:
+            command.extend(["--header", "@-"])
+        command.append(url)
+        try:
+            proc = subprocess.run(command, input=(f"Authorization: Bearer {key}\n" if key else "").encode(),
+                                  capture_output=True, timeout=15)
+        except OSError:
+            report.add("curl_missing", "异常", "无法启动 curl。检查安装和 PATH。")
+            return
+        except subprocess.TimeoutExpired:
+            report.add("timeout", "异常", NETWORK[28][1])
+            return
+        if proc.returncode:
+            check, hint = NETWORK.get(proc.returncode, ("transport", "请求未完成。按 curl 退出码检查连接或客户端配置。"))
+            report.add(check, "异常", hint, curl_exit=proc.returncode)
+            return
+        raw = headers.read_bytes().decode("latin1") if headers.exists() else ""
+        # HTTPS 代理的 CONNECT 响应可能在目标响应前面。
+        blocks = re.split(r"(?m)^(?=HTTP/)", raw)
+        block = blocks[-1]
+        match = re.match(r"HTTP/\S+ (\d{3})\b", block)
+        if not match:
+            report.add("invalid_http", "异常", "未取得可识别的 HTTP 响应。")
+            return
+        status = int(match[1])
+        evidence = {"http": status}
+        rid = re.search(r"(?im)^x-request-id:[ \t]*([a-zA-Z0-9_-]{1,128})[ \t]*\r?$", block)
+        if rid and (not key or key not in rid[1]):
+            evidence["request_id"] = rid[1]
+        if not key and (status == 401 or (chat and status in (200, 302, 404, 405))):
+            report.add("http_reached", "通过", "目标 URL 返回 HTTP 响应。本次匿名探测仅验证连通性。", **evidence)
+            return
+        try:
+            body = json.loads(proc.stdout)
+        except (ValueError, UnicodeError, RecursionError):
+            body = None
+        if key and status == 200 and isinstance(body, dict) and body.get("object") in ("model", "list"):
+            report.add("authenticated", "通过", "成功读取模型信息。生成请求和计费额度尚未验证。", **evidence)
+        else:
+            check, hint = classify(status, body)
+            report.add(check, "异常", hint, **evidence)
+
+
+def api(args, r):
+    key = os.getenv("OPENAI_API_KEY", "")
+    if not key:
+        r.add("key_missing", "异常", "当前进程未读到 OPENAI_API_KEY。请在出错程序的启动环境中设置并复测。")
+    elif not key.isascii() or any(not 33 <= ord(c) <= 126 for c in key):
+        r.add("key_format", "异常", "密钥含空白或非 ASCII 字符。请检查配置来源。")
+        key = ""
+    else:
+        r.add("key_visible", "通过", "当前进程可见 API 密钥。")
+    if os.getenv("OPENAI_BASE_URL", API).rstrip("/") != API:
+        r.add("unsupported_endpoint", "异常", "OPENAI_BASE_URL 与官方 v1 地址不符。已跳过网络探测。")
+        return
+    if args.model and not MODEL.fullmatch(args.model):
+        r.add("invalid_model", "异常", "请检查 --model 的模型标识。")
+        return
+    r.add("target", "信息", "检测官方 API 模型端点。", endpoint=API, model=args.model or "模型列表")
+    if not args.offline:
+        if not (args.auth and key):
+            r.add("anonymous", "信息", "匿名探测。有效密钥鉴权可使用 --auth 单独验证。")
+        probe(r, API + "/models" + ("/" + args.model if args.model else ""), key if args.auth else None)
+
+
+def codex_command(*arguments):
+    proc = subprocess.run(["codex", *arguments], capture_output=True, timeout=8)
+    return proc.returncode, (proc.stdout + proc.stderr).decode(errors="replace")
+
+
+def codex(args, r):
+    try:
+        version_code, text = codex_command("--version")
+        version = re.search(r"codex-cli ([\d.]+(?:-[a-zA-Z0-9.]+)?)", text)
+        if version_code or not version:
+            r.add("codex_version", "异常", "无法确认 Codex CLI 版本。检查 PATH。")
+            return
+        r.add("codex_version", "通过", "已发现 Codex CLI。", version=version[1])
+        code, login = codex_command("login", "status")
+    except (OSError, subprocess.TimeoutExpired):
+        r.add("codex_cli", "异常", "Codex CLI 无法启动或超时。检查 PATH 和安装状态。")
+        return
+    login = login.lower()
+    chat = code == 0 and "logged in" in login and "chatgpt" in login
+    if chat:
+        r.add("chatgpt_login", "通过", "CLI 报告已使用 ChatGPT 登录。会话有效性需由实际请求验证。")
+    elif code == 0 and "logged in" in login and "api key" in login:
+        r.add("api_login", "通过", "CLI 报告已使用 API Key 登录。")
+    else:
+        r.add("login_unknown", "异常", "未确认 CLI 登录。运行 codex login status 核对后复测。")
+        return
+    config_path = Path(os.getenv("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
+    try:
+        with config_path.open("rb") as f:
+            config = tomllib.load(f)
+    except FileNotFoundError:
+        config = {}
+    except (ValueError, OSError):
+        r.add("config_invalid", "异常", "无法读取用户级 config.toml。检查权限和 TOML 格式。")
+        return
+    profile = config.get("profile")
+    if profile:
+        profiles = config.get("profiles", {})
+        selected = profiles.get(profile) if isinstance(profiles, dict) and isinstance(profile, str) else None
+        if not isinstance(selected, dict):
+            r.add("profile_invalid", "异常", "用户配置中指定的 profile 无法解析。")
+            return
+        config.update(selected)
+    url = CHAT if chat else API
+    configured = config.get("chatgpt_base_url" if chat else "openai_base_url", url)
+    if (config.get("model_provider", "openai") != "openai" or not isinstance(configured, str)
+        or configured.rstrip("/") != url or (not chat and os.getenv("OPENAI_BASE_URL", API).rstrip("/") != API)):
+        r.add("unsupported_endpoint", "异常", "检测到非默认服务配置。请核对官方服务地址。")
+        return
+    model = config.get("model")
+    r.add("target", "信息", "按用户级配置选择探测目标。", endpoint=url,
+          model=model if isinstance(model, str) and MODEL.fullmatch(model) else "未识别或使用默认值")
+    if not args.offline:
+        probe(r, url + ("/responses" if chat else "/models"), chat=chat)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    for name in ("api", "codex"):
+        sub = modes.add_parser(name)
+        sub.add_argument("--json", action="store_true", help="输出可比较的 JSON 报告")
+        sub.add_argument("--offline", action="store_true", help="仅检查本机配置")
+        if name == "api":
+            sub.add_argument("--auth", action="store_true", help="使用当前密钥查询官方模型信息")
+            sub.add_argument("--model", help="检查指定模型")
+    diff = modes.add_parser("compare", help="离线对比终端与 IDE 的 JSON 自检报告")
+    diff.add_argument("terminal", help="终端报告")
+    diff.add_argument("ide", help="IDE 报告")
+    args = parser.parse_args()
+    if args.mode == "compare":
+        from report_compare import compare
+        return compare(args.terminal, args.ide, NETWORK)
+    r = Report(args.mode)
+    proxy = any(os.getenv(k) for k in ("https_proxy","HTTPS_PROXY","all_proxy","ALL_PROXY"))
+    r.add("proxy_env", "信息", "当前进程的 HTTPS 代理变量状态。", configured=proxy,
+          no_proxy=bool(os.getenv("no_proxy") or os.getenv("NO_PROXY")))
+    if args.offline:
+        r.add("offline", "信息", "已按要求跳过网络检测。")
+    (api if args.mode == "api" else codex)(args, r)
+    return r.finish(args.json)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

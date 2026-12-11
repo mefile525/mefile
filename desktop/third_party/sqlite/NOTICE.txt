@@ -1,0 +1,10 @@
+SQLite 3.55.0
+Authors: SQLite developers, including D. Richard Hipp and contributors.
+Source: https://www.sqlite.org/download.html
+Public-domain dedication: https://www.sqlite.org/copyright.html
+Bundled official sqlite3 command-line executables for database recovery.
+
+SHA3-256 of official download archives
+osx-arm64 0317daee1cd64cae4f4e2dd7b973ee5a1a2cb1cbdd070bfc8e14b86be36a0510
+osx-x64 33dcccff02e5f94fdc3e716e73e065a6fc8905c584c1f5ebc07382a8dce2dbb2
+win-x64 44f171f4e6a60b71f07863c30047862cf0a0d0dc980e9db2c11bb14ed447d890
